@@ -83,7 +83,84 @@ curl localhost:8000/films/1/rerecord-queue
 
 ---
 
-## 3. 领域规则（实现口径）
+## 3. 审片核对：找出需要改稿的解说段（`POST /films/{id}/script-review`）
+
+补录排期解决“解说放在哪几秒”，审片接口解决“**解说稿这样讲行不行**”。
+审片员提交一份事实标注，服务按**当前对白表与当前排期**逐条核对，只读、不写库，
+对白或排期一变，再调一次即可重查。
+
+### 提交内容
+
+```json
+{
+  "facts": [
+    {"fact_id": "F1", "reveal_at": 0,  "dialogue_number": 1},
+    {"fact_id": "F2", "reveal_at": 30, "dialogue_number": 1}
+  ],
+  "annotations": [
+    {"order_index": 1, "fact_ids": ["F1"], "requisite_ids": []},
+    {"order_index": 2, "fact_ids": ["F2"], "requisite_ids": ["F1"]}
+  ]
+}
+```
+
+- `facts`：剧情事实表。每条给出 `fact_id`、`reveal_at`（该事实**最早可由解说揭晓**
+  的秒数）、`dialogue_number`（**讲明它的对白编号**，按当前对白表的 1 起始顺序号，
+  即对白接口 `order_index + 1`；响应的 `dialogues` 快照同时给出两个编号）。
+- `annotations`：逐解说段（用 `order_index` 对应排期段）注明
+  `fact_ids`（这段要讲哪些事实）与 `requisite_ids`（开口前观众得知道哪些前情）。
+- 字段兼容常见别名（`id/fact_id`、`dialogue/dialogue_number`、`facts` 裸字符串、
+  `prerequisites/requisites`、`segments/annotations` 等）。
+
+### 核对口径
+
+1. 事实在**对白播完**（对白 `end` 时刻）或**通过检查的解说段播完**后才算观众已知；
+   通过段的 `end` 恰好等于下一段 `start`（首尾相接）时，下一段开口即视为已知。
+2. 解说段开口 `start` **早于**任一要讲事实的 `reveal_at`（`start < reveal_at`）
+   → `early_reveal` 提前揭晓（等号不算违规）。
+3. 开口时任一前情还没有有效来源 → `missing_requisite` 前情缺失，并给出原因码：
+   `self_reference`（本段才讲）、`only_in_failed_segment`（只由未通过段讲）、
+   `only_in_unscheduled_segment`（只由未排期段讲）、`later_segment`（更晚的段才讲）、
+   `stale_dialogue_ref`（讲明对白已不存在且无其它来源）、`no_source`（无任何来源）。
+4. **出问题的段不通过**，它讲的事实不能为后面的段提供前情（失败会级联）。
+5. **未排期的解说段**单列在 `unscheduled_annotations`，不参与时间线核对，
+   也不能讲明事实或提供前情。
+6. 引用了对白表中**已不存在的对白编号**（整表替换/删除导致）单列在
+   `stale_dialogue_refs`，失效引用不产生讲明事件。
+7. 对每条**已满足**的前情，响应给出最早讲明它的来源（对白或通过的解说段 + 时刻）；
+   `problems` 是扁平问题清单，直接带段号与事实 id。
+
+### 在 /docs 里演示「删掉一条对白后重查」
+
+1. `POST /demo/seed` 造片，拿到 `film_id`（片内对白 3 条、解说 5 段，段 5 未排期）。
+2. `POST /films/{id}/script-review`，用内置示例（或 `docs/script-review.example.json`）：
+   - 段 2 在 27 秒开口讲 `F2`，但 `reveal_at=30` → `early_reveal`；
+   - 段 3 的前情 `F3` 只由失败的段 2 讲 → `missing_requisite / only_in_failed_segment`；
+   - 段 5 未排期 → 进 `unscheduled_annotations`；`F3` 引用的对白 9 不存在 → 进
+     `stale_dialogue_refs`。
+3. `PUT /films/{id}/dialogues` 用 `docs/dialogues.without-third.example.json`
+   **删掉第 3 条对白**。
+4. 再调一次同一个 `script-review`：`F5` 对对白 3 的引用新出现在
+   `stale_dialogue_refs`（`stale_dialogue_ref_count` 从 1 变 2），对白快照只剩两条。
+
+```bash
+# 等价 curl 流程
+curl -X POST localhost:8000/demo/seed
+curl -X POST localhost:8000/films/1/script-review \
+  -H 'Content-Type: application/json' -d @docs/script-review.example.json
+curl -X PUT localhost:8000/films/1/dialogues \
+  -H 'Content-Type: application/json' -d @docs/dialogues.without-third.example.json
+curl -X POST localhost:8000/films/1/script-review \
+  -H 'Content-Type: application/json' -d @docs/script-review.example.json
+```
+
+结构类问题（事实 id 重复、引用了未定义事实/不存在的段号、`reveal_at` 超片长等）
+返回 422 并带错误码；状态类问题（提前揭晓、缺前情、失效引用、未排期）统一在 200
+响应的各清单里体现。
+
+---
+
+## 4. 领域规则（实现口径）
 
 ### 时间与区间
 
@@ -141,7 +218,7 @@ curl localhost:8000/films/1/rerecord-queue
 
 ---
 
-## 4. 状态字段怎么读
+## 5. 状态字段怎么读
 
 `GET /films/{id}` 的每个 segment 同时给出正交状态与组合状态，避免歧义：
 
@@ -162,7 +239,7 @@ curl localhost:8000/films/1/rerecord-queue
 
 ---
 
-## 5. API 一览
+## 6. API 一览
 
 | 方法 & 路径 | 说明 |
 | --- | --- |
@@ -179,6 +256,7 @@ curl localhost:8000/films/1/rerecord-queue
 | `GET /films/{id}/schedule` | 排期视图（已排 / 未排 / 补录队列 + 最近一次运行） |
 | `POST /films/{id}/schedule/run` | 手动重排（幂等）；别名 `/reschedule` |
 | `GET /films/{id}/rerecord-queue` | **补录名单** |
+| `POST /films/{id}/script-review` | **审片核对**：按当前对白与排期检查事实标注，列出要改稿的解说段 |
 | `POST /demo/seed` | 一键生成对白补标演示场景 |
 | `GET /health` | 健康检查（含 SQLite 连通性） |
 
@@ -188,7 +266,7 @@ curl localhost:8000/films/1/rerecord-queue
 
 ---
 
-## 6. 配置
+## 7. 配置
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -197,19 +275,25 @@ curl localhost:8000/films/1/rerecord-queue
 
 ---
 
-## 7. 目录结构
+## 8. 目录结构
 
 ```
 app/
   main.py        # FastAPI 路由 / OpenAPI 示例 / 异常处理 / CORS
   schemas.py     # Pydantic 模型、整秒校验、字段别名兼容
-  services.py    # 事务脚本：录入、碰撞、锁定、重排、查询视图
+  services.py    # 事务脚本：录入、碰撞、锁定、重排、查询视图、审片核对编排
   scheduler.py   # 纯函数排期 DP（无框架依赖，可独立单测）
+  review.py      # 纯函数审片核对（提前揭晓/前情/失效引用/未排期，可独立单测）
   db.py          # SQLite 建表、连接、行映射、事务上下文
   demo.py        # /demo/seed 演示场景
 tests/
-  test_scheduler.py  # 规则单测 + 80 组穷举 oracle
-  test_api_flow.py   # HTTP + SQLite 端到端与原子性测试
+  test_scheduler.py          # 排期规则单测 + 80 组穷举 oracle
+  test_review.py             # 审片纯算法单测（边界、级联、原因分类）
+  test_script_review_api.py  # 审片 API 端到端（含删对白后重查、422、只读）
+  test_api_flow.py           # 排期 HTTP + SQLite 端到端与原子性测试
+docs/
+  script-review.example.json                  # 审片标注示例（配合 /demo/seed）
+  dialogues.without-third.example.json        # 删掉第 3 条对白后的对白表
 Dockerfile
 docker-compose.yml
 requirements.txt / requirements-dev.txt

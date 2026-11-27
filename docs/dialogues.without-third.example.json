@@ -1,0 +1,6 @@
+{
+  "dialogues": [
+    {"start": 10, "end": 16, "speaker": "旁白", "text": "初始对白 A"},
+    {"start": 22, "end": 27, "speaker": "配角", "text": "补标对白 C（新增）"}
+  ]
+}

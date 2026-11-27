@@ -24,6 +24,7 @@ from .schemas import (
     FilmUpdate,
     IntakeIn,
     RecordingIn,
+    ScriptReviewIn,
     SegmentBatch,
 )
 
@@ -111,6 +112,30 @@ _EX_RECORDING = {
     },
 }
 
+# 与 POST /demo/seed 产出的 120 秒短片对齐（段5 未排期；段2 排期 [27,35)）
+_EX_SCRIPT_REVIEW = {
+    "审片标注（配合 /demo/seed 使用）": {
+        "summary": "含提前揭晓、前情级联、失效对白引用与未排期段；删掉对白3 后重查可见变化",
+        "value": {
+            "facts": [
+                {"fact_id": "F1", "reveal_at": 0, "dialogue_number": 1},
+                {"fact_id": "F2", "reveal_at": 30, "dialogue_number": 1},
+                {"fact_id": "F3", "reveal_at": 0, "dialogue_number": 9},
+                {"fact_id": "F4", "reveal_at": 0, "dialogue_number": 2},
+                {"fact_id": "F5", "reveal_at": 70, "dialogue_number": 3},
+                {"fact_id": "F6", "reveal_at": 20, "dialogue_number": 1},
+            ],
+            "annotations": [
+                {"order_index": 1, "fact_ids": ["F1"], "requisite_ids": []},
+                {"order_index": 2, "fact_ids": ["F2", "F3"], "requisite_ids": ["F1"]},
+                {"order_index": 3, "fact_ids": ["F4", "F6"], "requisite_ids": ["F3"]},
+                {"order_index": 4, "fact_ids": ["F5"], "requisite_ids": ["F4", "F6"]},
+                {"order_index": 5, "fact_ids": ["F2"], "requisite_ids": ["F1"]},
+            ],
+        },
+    }
+}
+
 
 def create_app(db_path: Optional[str] = None) -> FastAPI:
     db_path = db_path or default_db_path()
@@ -162,6 +187,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 "PUT /films/{id}/dialogues",
                 "GET /films/{id}/schedule",
                 "GET /films/{id}/rerecord-queue",
+                "POST /films/{id}/script-review",
             ],
         }
 
@@ -365,6 +391,19 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 "count": len(view["rerecord_queue"]),
                 "rerecord_queue": view["rerecord_queue"],
             }
+
+    # ------------------------------------------------------------------ 审片
+    @router.post(
+        "/films/{film_id}/script-review",
+        tags=["script-review"],
+        summary="审片：按当前对白与排期核对事实标注，找出要改稿的解说段",
+    )
+    def script_review(
+        film_id: int,
+        payload: ScriptReviewIn = Body(..., openapi_examples=_EX_SCRIPT_REVIEW),
+    ) -> dict[str, Any]:
+        with db_session(app.state.db_path) as conn:
+            return services.review_script(conn, film_id, payload)
 
     # 根路径与 /api、/api/v1 前缀都挂同一套路由（后两者不在 /docs 重复展示）
     app.include_router(router)

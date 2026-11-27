@@ -3,6 +3,47 @@
 任务：短片补标对白后，让口述影像编辑知道哪些解说要重录；FastAPI + SQLite
 实现补录排期，Docker Compose 启动，`/docs` 可演示对白补标。
 
+> 二期增量：新增**审片核对 API** `POST /films/{id}/script-review`——
+> 审片员提交剧情事实（含最早可揭晓秒数、讲明对白编号）与逐解说段标注
+> （要讲哪些事实、开口前需要哪些前情），服务按当前对白表与排期核对，
+> 找出需要改稿的解说段。详见下文「〇、二期：审片核对」。
+
+## 〇、二期：审片核对（script-review）
+
+### 做成了什么（对照需求）
+
+| 需求 | 实现位置 / 说明 |
+| --- | --- |
+| 提交剧情事实：最早可由解说揭晓的秒数 + 讲明它的对白编号 | `FactIn`（`schemas.py`）：`fact_id`、`reveal_at`（整秒、≥0、≤片长）、`dialogue_number`（1 起始对白编号） |
+| 按解说段注明讲哪些事实、开口前需要哪些前情 | `SegmentAnnotationIn`：`order_index` + `fact_ids` + `requisite_ids`；兼容 `facts`/`prerequisites` 等别名与裸字符串 |
+| 按当前对白和排期核对 | `services.review_script` 只读组装当前对白/已排期/未排期段，调用纯算法 `app/review.py`；不写库，对白/排期变更后重查即可 |
+| 对白或通过检查的解说播完才算讲明；end 等于下一段起点也算 | 讲明时刻取对白 `end` / 通过段 `end`；前情判定 `conveyed_at <= segment.start`，首尾相接天然满足 |
+| 开口早于任一事实允许揭晓时刻 → 列段号与事实 | `early_reveal`（`start < reveal_at`，等号不违规），进 `problems` 并带 `seconds_early` |
+| 开口时还缺前情 → 列段号与事实 | `missing_requisite`，带原因码（自引用/只在失败段/只在未排期段/更晚段/失效对白/无来源） |
+| 出问题的段不能为后面的段提供前情 | 只有 `passed` 段在播完后才登记 narration 来源；失败级联有专门单测 |
+| 已满足前情指出最早讲明它的对白或解说 | `satisfied_requisites[].earliest_source`：`kind=dialogue/narration` + 编号 + `conveyed_at`，多来源取时刻最早（同时刻先对白） |
+| 单列未排的解说 | `unscheduled_annotations`（含 `can_provide_context=false`），不参与时间线、不提供前情 |
+| 单列已不存在的对白引用 | `stale_dialogue_refs`（事实 + 失效对白编号 + reveal_at），失效引用不产生讲明事件 |
+| Docker Compose 启动、/docs 演示删对白后重查 | 路由内置可 Try-it-out 示例；`docs/script-review.example.json` 与 `docs/dialogues.without-third.example.json`；真实 uvicorn 进程已跑通「seed → 核对 → 删对白3 → 重查 stale 1→2」 |
+| 收尾核对改动并自测 | 全量 `pytest` 124 passed（原 102 + 审片纯算法 14 + 审片 API 8）；见下 |
+
+结构校验（422，带错误码）：事实 id 重复 `duplicate_fact_id`、
+`reveal_at` 超片长 `reveal_at_beyond_duration`、段标注重复
+`duplicate_annotation_order`、段号不存在 `unknown_segment_order`、
+引用未定义事实 `unknown_fact_id`、短片不存在 404。
+
+### 设计要点
+
+- 纯算法放在 `app/review.py`，只依赖 dataclass，与 FastAPI/SQLite 解耦，
+  可独立单测；服务层负责结构校验与数据组装，接口只读、不改排期与对白。
+- 对白编号采用**当前对白表的 1 起始顺序号**（= 对白接口 `order_index + 1`）；
+  响应 `dialogues` 快照同时给出 `number` 与 `order_index` 与 `dialogue_id`，
+  整表替换导致旧编号失效时由 `stale_dialogue_refs` 显式暴露。
+- 原因分类优先级：自引用 → 只在未排期段 → 只在失败段 → 更晚通过段 →
+  失效对白引用 → 无来源（兜底，合法输入下不可达）。
+
+---
+
 ## 一、做成了什么（对照需求）
 
 | 需求 | 实现位置 / 说明 |
@@ -45,9 +86,22 @@
 在本仓库 `.venv`（Python 3.11.2）下执行 `pytest`：
 
 ```
-102 passed
+124 passed
 ```
 
+- 二期新增：
+  - `tests/test_review.py`（14 个，纯算法）：全部通过的干净场景、对白未播完即开口、
+    提前揭晓与等号边界、通过段 `end == 下一段 start` 的前情传递、失败段级联
+    （`only_in_failed_segment`）、未排期段单列且不提供前情
+    （`only_in_unscheduled_segment`）、失效对白引用（`stale_dialogue_ref`）、
+    更晚段（`later_segment`）、自引用、最早来源在对白/解说间的取舍、扁平问题清单、
+    未标注段忽略、完整演示场景计数。
+  - `tests/test_script_review_api.py`（8 个，HTTP 端到端）：基线问题段与汇总字段、
+    对白播完时刻与首尾相接边界、**删对白后重查 stale 引用增加**、接口只读不改数据、
+    五类 422 结构校验、字段别名与 `/api/v1` 前缀、404、空标注。
+  - 真实进程验证：`uvicorn` 起服务后用 curl 跑通
+    `demo/seed → script-review → PUT 删对白3 → script-review 重查`，
+    `stale_dialogue_ref_count` 从 1 变 2，`/docs` 与 `/openapi.json` 均 200。
 - `tests/test_scheduler.py`：
   - 窗口/顺序、首尾相接允许、严格重叠判定；
   - 最大化段数的取舍用例（跳过堵死后续的段1，保段2+段3）；
@@ -75,18 +129,24 @@
 
 1. **本沙箱没有 docker CLI / daemon**（`command -v docker` 为空、无 `/var/run/docker.sock`），
    所以 `docker compose up --build` 没能在本机实际执行；已做到：
-   Dockerfile 按标准 `python:3.11-slim` 编写、compose YAML 解析通过、
-   等价的依赖全新安装 + uvicorn 启动 + HTTP 自测通过。首次在有 Docker 的机器上
-   建议仍跑一次 `docker compose build` 确认拉取基础镜像。
-2. 没有做用户认证/权限、多租户；这是单一编辑部内部工具的假设。
-3. 没有做分页（短片列表）与数据库迁移框架（表结构用 `CREATE TABLE IF NOT EXISTS`，
+   Dockerfile/compose 文件未改动且按标准 `python:3.11-slim` 编写、compose YAML 可解析、
+   等价的依赖安装 + uvicorn 启动 + HTTP 自测（含新审片接口与删对白重查）通过。
+   首次在有 Docker 的机器上建议仍跑一次 `docker compose build` 确认拉取基础镜像。
+2. 审片对白编号是**当前对白表的 1 起始顺序号**而非稳定外键：整表替换对白后，
+   保留下来的对白若位置变化，编号含义会变（响应快照同时给 `order_index`/`dialogue_id`
+   以便人工核对，失效编号会进 `stale_dialogue_refs`）。后续若要稳定引用，可改为
+   对白表增加稳定 `ref` 字段。
+3. 审片接口为**只读**：不保存标注与核对结果，也不自动回写排期；每次按当前状态实时计算。
+   `no_source` 原因码在合法输入（每条事实都声明对白编号）下不可达，仅作防御兜底。
+4. 没有做用户认证/权限、多租户；这是单一编辑部内部工具的假设。
+5. 没有做分页（短片列表）与数据库迁移框架（表结构用 `CREATE TABLE IF NOT EXISTS`，
    目前 v1 够用；后续改 schema 建议引入 Alembic）。
-4. `/docs` 的 Swagger UI 静态资源走 FastAPI 默认 CDN，完全离线的浏览器环境可能需要自托管资源。
-5. 规范只规定了两级优化目标；第三级确定性 tie-break（起点和最小）是我加的实现选择，
+6. `/docs` 的 Swagger UI 静态资源走 FastAPI 默认 CDN，完全离线的浏览器环境可能需要自托管资源。
+7. 规范只规定了两级优化目标；第三级确定性 tie-break（起点和最小）是我加的实现选择，
    任何满足前两级的方案都算正确。
-6. 未做“删除短片/删除某段”的专用接口（整表 PUT 可达到替换效果）；也未保存录音尝试历史，
+8. 未做“删除短片/删除某段”的专用接口（整表 PUT 可达到替换效果）；也未保存录音尝试历史，
    只保存当前有效实录区间与排期运行审计。
-7. 按环境约定**未替用户创建 git commit**；全部改动目前在工作区（`.venv/`、`data/`、
+9. 按环境约定**未替用户创建 git commit**；全部改动目前在工作区（`.venv/`、`data/`、
    `__pycache__` 已在 `.gitignore`）。
 
 ## 四、本地复现实验命令

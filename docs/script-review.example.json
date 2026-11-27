@@ -1,0 +1,17 @@
+{
+  "facts": [
+    {"fact_id": "F1", "reveal_at": 0, "dialogue_number": 1},
+    {"fact_id": "F2", "reveal_at": 30, "dialogue_number": 1},
+    {"fact_id": "F3", "reveal_at": 0, "dialogue_number": 9},
+    {"fact_id": "F4", "reveal_at": 0, "dialogue_number": 2},
+    {"fact_id": "F5", "reveal_at": 70, "dialogue_number": 3},
+    {"fact_id": "F6", "reveal_at": 20, "dialogue_number": 1}
+  ],
+  "annotations": [
+    {"order_index": 1, "fact_ids": ["F1"], "requisite_ids": []},
+    {"order_index": 2, "fact_ids": ["F2", "F3"], "requisite_ids": ["F1"]},
+    {"order_index": 3, "fact_ids": ["F4", "F6"], "requisite_ids": ["F3"]},
+    {"order_index": 4, "fact_ids": ["F5"], "requisite_ids": ["F4", "F6"]},
+    {"order_index": 5, "fact_ids": ["F2"], "requisite_ids": ["F1"]}
+  ]
+}

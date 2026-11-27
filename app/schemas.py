@@ -259,3 +259,111 @@ class RecordingIn(_FlexibleModel):
         if self.recorded_end <= self.recorded_start:
             raise ValueError("实录时段必须满足 start < end")
         return self
+
+
+# ---------------------------------------------------------------------------
+# 审片标注（事实揭晓表 + 逐解说段标注）
+# ---------------------------------------------------------------------------
+
+
+def _str_list(v: Any) -> list[str]:
+    """字符串 -> 单元素列表；列表元素统一转成去空白的非空字符串。"""
+    if v is None:
+        return []
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, (list, tuple)):
+        raise ValueError("必须是字符串或字符串数组")
+    out = [str(x).strip() for x in v]
+    if any(not x for x in out):
+        raise ValueError("事实 id 不能为空字符串")
+    return out
+
+
+FactIdList = Annotated[list[str], BeforeValidator(_str_list)]
+
+
+class FactIn(_FlexibleModel):
+    """剧情事实：最早可由解说揭晓的秒数 + 讲明它的对白编号（1 起始）。"""
+
+    fact_id: str = Field(
+        validation_alias=AliasChoices("fact_id", "id", "fact", "key"),
+    )
+    reveal_at: Second = Field(
+        ge=0,
+        validation_alias=AliasChoices(
+            "reveal_at", "earliest_reveal_at", "reveal_second",
+            "earliest_second", "reveal_time",
+        ),
+        description="该事实最早可由解说揭晓的秒数；解说开口早于它即提前揭晓",
+    )
+    dialogue_number: int = Field(
+        ge=1,
+        validation_alias=AliasChoices(
+            "dialogue_number", "dialogue_no", "dialogue_ref",
+            "dialogue_index", "dialogue_id_ref", "dialogue",
+        ),
+        description="讲明该事实的对白编号（当前对白表的 1 起始顺序号）",
+    )
+
+    @model_validator(mode="after")
+    def _check_id(self) -> "FactIn":
+        self.fact_id = self.fact_id.strip()
+        if not self.fact_id:
+            raise ValueError("fact_id 不能为空")
+        return self
+
+
+class SegmentAnnotationIn(_FlexibleModel):
+    """逐解说段标注：要讲哪些事实、开口前观众得知道哪些前情。"""
+
+    order_index: int = Field(
+        ge=1,
+        validation_alias=AliasChoices(
+            "order_index", "order", "segment_order", "index", "seq", "no",
+        ),
+        description="解说段的剧情顺序号（与排期段 order_index 对应）",
+    )
+    fact_ids: FactIdList = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            "fact_ids", "facts", "fact", "tells", "conveys",
+        ),
+    )
+    requisite_ids: FactIdList = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            "requisite_ids", "requisites", "prerequisites",
+            "prerequisite_fact_ids", "requires", "context",
+        ),
+    )
+
+
+class ScriptReviewIn(_FlexibleModel):
+    """审片员提交的整份标注。"""
+
+    facts: list[FactIn] = Field(default_factory=list)
+    annotations: list[SegmentAnnotationIn] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            "annotations", "segment_annotations", "segments", "notes",
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_keys(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if "facts" not in d:
+            for k in ("fact_sheet", "fact_list", "plot_facts"):
+                if isinstance(d.get(k), list):
+                    d["facts"] = d[k]
+                    break
+        if "annotations" not in d:
+            for k in ("segment_annotations", "segment_notes", "ads"):
+                if isinstance(d.get(k), list):
+                    d["annotations"] = d[k]
+                    break
+        return d

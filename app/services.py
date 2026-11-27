@@ -9,9 +9,18 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from .db import dialogue_to_dict, segment_to_dict
+from .review import (
+    DialogueSlot,
+    FactSpec,
+    ScheduledSlot,
+    SegmentAnnotation,
+    UnscheduledSlot,
+    review_annotations,
+)
 from .scheduler import ScheduleCandidate, schedule_segments
 
 
@@ -628,4 +637,132 @@ def schedule_view(conn: sqlite3.Connection, film_id: int) -> dict[str, Any]:
         "rerecord_queue": rerecord_queue,
         "stats": detail["stats"],
         "last_run": last_run,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 审片核对：事实揭晓表 + 逐段标注 vs 当前对白表与排期
+# ---------------------------------------------------------------------------
+
+def review_script(conn: sqlite3.Connection, film_id: int, payload: Any) -> dict[str, Any]:
+    """核对解说稿事实标注，找出需要改稿的解说段（只读，不写库）。"""
+    film = get_film_or_404(conn, film_id)
+    duration = film["duration"]
+
+    # ---- 结构校验 -----------------------------------------------------
+    fact_ids = [f.fact_id for f in payload.facts]
+    if len(set(fact_ids)) != len(fact_ids):
+        dupes = sorted({fid for fid in fact_ids if fact_ids.count(fid) > 1})
+        raise DomainError(
+            422,
+            "duplicate_fact_id",
+            f"事实 id 在 facts 中重复：{dupes}",
+            {"fact_ids": dupes},
+        )
+    for f in payload.facts:
+        if f.reveal_at > duration:
+            raise DomainError(
+                422,
+                "reveal_at_beyond_duration",
+                f"事实 {f.fact_id} 的 reveal_at={f.reveal_at} 超过片长 {duration}",
+                {"fact_id": f.fact_id, "reveal_at": f.reveal_at, "duration": duration},
+            )
+
+    seg_rows = list_segments(conn, film_id)
+    existing_orders = {r["order_index"] for r in seg_rows}
+    ann_orders = [a.order_index for a in payload.annotations]
+    if len(set(ann_orders)) != len(ann_orders):
+        dupes = sorted({o for o in ann_orders if ann_orders.count(o) > 1})
+        raise DomainError(
+            422,
+            "duplicate_annotation_order",
+            f"解说段标注的 order_index 重复：{dupes}",
+            {"orders": dupes},
+        )
+    unknown_orders = sorted(set(ann_orders) - existing_orders)
+    if unknown_orders:
+        raise DomainError(
+            422,
+            "unknown_segment_order",
+            f"这些 order_index 在当前短片中不存在：{unknown_orders}",
+            {"orders": unknown_orders},
+        )
+
+    fact_id_set = set(fact_ids)
+    for a in payload.annotations:
+        bad_facts = sorted(
+            {fid for fid in (*a.fact_ids, *a.requisite_ids) if fid not in fact_id_set}
+        )
+        if bad_facts:
+            raise DomainError(
+                422,
+                "unknown_fact_id",
+                f"段 {a.order_index} 引用了 facts 中未定义的事实：{bad_facts}",
+                {"order_index": a.order_index, "fact_ids": bad_facts},
+            )
+
+    # ---- 组装纯算法输入 ----------------------------------------------
+    dialogue_rows = list_dialogues(conn, film_id)
+    dialogue_slots = [
+        DialogueSlot(
+            number=r["ord"] + 1,
+            dialogue_id=r["id"],
+            start=r["start_sec"],
+            end=r["end_sec"],
+        )
+        for r in dialogue_rows
+    ]
+
+    scheduled_slots: list[Any] = []
+    unscheduled_slots: list[Any] = []
+    for r in seg_rows:
+        if r["scheduled_start"] is not None and r["scheduled_end"] is not None:
+            scheduled_slots.append(
+                ScheduledSlot(
+                    segment_id=r["id"],
+                    order_index=r["order_index"],
+                    start=r["scheduled_start"],
+                    end=r["scheduled_end"],
+                )
+            )
+        else:
+            unscheduled_slots.append(
+                UnscheduledSlot(segment_id=r["id"], order_index=r["order_index"])
+            )
+
+    fact_specs = [
+        FactSpec(
+            fact_id=f.fact_id,
+            reveal_at=f.reveal_at,
+            dialogue_number=f.dialogue_number,
+        )
+        for f in payload.facts
+    ]
+    annotations = [
+        SegmentAnnotation(
+            order_index=a.order_index,
+            fact_ids=tuple(a.fact_ids),
+            requisite_ids=tuple(a.requisite_ids),
+        )
+        for a in payload.annotations
+    ]
+
+    result = review_annotations(
+        facts=fact_specs,
+        annotations=annotations,
+        dialogues=dialogue_slots,
+        scheduled=scheduled_slots,
+        unscheduled=unscheduled_slots,
+    )
+
+    return {
+        "film_id": film_id,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "conventions": result.conventions,
+        "dialogues": result.dialogues,
+        "stale_dialogue_refs": result.stale_dialogue_refs,
+        "unscheduled_annotations": result.unscheduled_annotations,
+        "segment_reviews": result.segment_reviews,
+        "problems": result.problems,
+        "summary": result.summary,
     }
